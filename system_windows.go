@@ -73,6 +73,7 @@ var _ [88]byte = [unsafe.Sizeof(neighbor{})]byte{}
 var (
 	bestInterface   = ipHelper.NewProc("GetBestInterface")
 	resolveNeighbor = ipHelper.NewProc("ResolveIpNetEntry2")
+	sendARP         = ipHelper.NewProc("SendARP")
 )
 
 // linkLayer asks every address by ARP. Windows first discards what it remembered, so only devices
@@ -105,7 +106,13 @@ func resolveMAC(ip string) string {
 	if r, _, _ := bestInterface.Call(uintptr(binary.LittleEndian.Uint32(row.address[:])), uintptr(unsafe.Pointer(&row.index))); r != 0 {
 		return ""
 	}
-	if r, _, _ := resolveNeighbor.Call(uintptr(unsafe.Pointer(&row)), 0); r != 0 || row.macLength != 6 {
+	r, _, _ := resolveNeighbor.Call(uintptr(unsafe.Pointer(&row)), 0)
+	if r == uintptr(syscall.ERROR_ACCESS_DENIED) { // the older function needs no special rights
+		row.macLength = uint32(len(row.mac))
+		r, _, _ = sendARP.Call(uintptr(binary.LittleEndian.Uint32(row.address[:])), 0,
+			uintptr(unsafe.Pointer(&row.mac)), uintptr(unsafe.Pointer(&row.macLength)))
+	}
+	if r != 0 || row.macLength != 6 {
 		return ""
 	}
 	mac := strings.ToUpper(net.HardwareAddr(row.mac[:6]).String())

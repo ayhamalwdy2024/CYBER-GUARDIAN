@@ -111,9 +111,15 @@ def resolve_windows(ip):
     row[0:2] = (2).to_bytes(2, "little")
     row[4:8] = address
     row[28:32] = index.value.to_bytes(4, "little")
-    if helper.ResolveIpNetEntry2(row, None) or int.from_bytes(row[72:76], "little") != 6:
+    result = helper.ResolveIpNetEntry2(row, None)
+    raw, size = row[40:46], int.from_bytes(row[72:76], "little")
+    if result == 5:  # access denied: the older function needs no special rights
+        buffer, length = ctypes.create_string_buffer(8), ctypes.c_ulong(8)
+        result = helper.SendARP(ctypes.c_ulong(int.from_bytes(address, "little")), 0, buffer, ctypes.byref(length))
+        raw, size = buffer[:6], length.value
+    if result or size != 6:
         return ""
-    mac = ":".join(f"{b:02X}" for b in row[40:46])
+    mac = ":".join(f"{b:02X}" for b in raw)
     return "" if mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF") else mac
 
 

@@ -20,7 +20,7 @@ CYBER GUARDIAN shows which devices are on your own network, which services they 
 
 | Area | What it does |
 |---|---|
-| Device discovery | Finds devices on your private network with address, name, vendor and open ports |
+| Device discovery | Finds devices on your private network with address, name, vendor and open ports, marks the computer you are using and checks every 30 seconds who is still connected |
 | IP cameras | Points out devices that answer like a camera, and says why |
 | Security assessment | Rates risky services such as Telnet, VNC or open databases and explains what to do |
 | Network monitoring | Live download and upload of this computer, plus the scan history |
@@ -46,7 +46,7 @@ The pictures show the built-in sample data, not a real network.
 > Download the program with **Google Chrome or Opera only, not with Microsoft Edge**. Edge may hold back the file because it is new and has no paid signature.
 
 1. Open this page in Chrome or Opera and download [**CyberGuardian.exe**](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/releases/latest/download/CyberGuardian.exe).
-2. Double-click it. The app opens in its own window.
+2. Double-click it. The app opens in its own window. From then on you also find **Cyber Guardian** in the Start menu and on the desktop.
 3. To quit, close the window. The program ends by itself shortly afterwards.
 
 Windows may show a warning the first time, because the file has no paid signature. Choose **More info**, then **Run anyway**. If the firewall asks during a scan, allow private networks only.
@@ -83,7 +83,7 @@ Open `http://127.0.0.1:8787` in the phone's browser if it does not open by itsel
 
 **Without Git:** download the [ZIP file](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/archive/refs/heads/main.zip)  
 **Update:** `git pull`, or download the new EXE  
-**Remove:** delete the program and the `.cyber-guardian` folder in your user folder
+**Remove:** on Windows, first choose "Remove icons" in the settings, then delete the program and the `.cyber-guardian` folder in your user folder
 
 ## First steps
 

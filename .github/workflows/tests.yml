@@ -34,6 +34,17 @@ jobs:
           cache: false
       - run: go vet .
       - run: go test -v .
+      - name: Look for devices as a user without administrator rights
+        shell: pwsh
+        run: |
+          go test -c -o C:\Users\Public\guardian.test.exe .
+          $password = ConvertTo-SecureString ([guid]::NewGuid().ToString() + "aA1!") -AsPlainText -Force
+          $null = New-LocalUser visitor -Password $password
+          Add-LocalGroupMember Users visitor -ErrorAction SilentlyContinue
+          $login = New-Object PSCredential visitor, $password
+          $run = Start-Process C:\Users\Public\guardian.test.exe -ArgumentList "-test.v", "-test.run", "OnlyReal" -Credential $login -LoadUserProfile -WorkingDirectory C:\Users\Public -Wait -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          Get-Content out.txt, err.txt
+          if (-not (Select-String "PASS: TestOnlyReal" out.txt)) { throw "failed without administrator rights" }
       - name: Build and start the program
         shell: pwsh
         run: ./packaging/check-windows.ps1

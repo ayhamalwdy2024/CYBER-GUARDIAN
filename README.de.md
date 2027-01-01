@@ -43,7 +43,7 @@ Die Bilder zeigen die eingebauten Beispieldaten, kein echtes Netzwerk.
 > Laden Sie das Programm **nur mit Google Chrome oder Opera herunter, nicht mit Microsoft Edge**. Edge hält die Datei eventuell zurück, weil sie neu ist und keine kostenpflichtige Signatur hat.
 
 1. Öffnen Sie diese Seite in Chrome oder Opera und laden Sie [**CyberGuardian.exe**](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/releases/latest/download/CyberGuardian.exe) herunter.
-2. Doppelklicken Sie darauf. Die App öffnet sich in einem eigenen Fenster.
+2. Doppelklicken Sie darauf. Die App öffnet sich in einem eigenen Fenster. Danach finden Sie **Cyber Guardian** auch im Startmenü und auf dem Desktop.
 3. Zum Beenden schließen Sie das Fenster. Das Programm endet kurz danach selbst.
 
 Windows zeigt beim ersten Start eventuell eine Warnung, weil die Datei keine kostenpflichtige Signatur hat. Wählen Sie **Weitere Informationen** und dann **Trotzdem ausführen**. Fragt die Firewall beim Scan, erlauben Sie nur private Netzwerke.
@@ -80,7 +80,7 @@ python app.py
 
 **Ohne Git:** [ZIP-Datei](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/archive/refs/heads/main.zip) herunterladen  
 **Aktualisieren:** `git pull` oder neue EXE laden  
-**Entfernen:** Programm und den Ordner `.cyber-guardian` im Benutzerordner löschen
+**Entfernen:** unter Windows zuerst in den Einstellungen „Symbole entfernen“ wählen, dann Programm und den Ordner `.cyber-guardian` im Benutzerordner löschen
 
 ## Grenzen
 

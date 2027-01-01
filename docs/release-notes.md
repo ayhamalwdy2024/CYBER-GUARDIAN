@@ -1,4 +1,9 @@
-First public release, in English, Arabic and German.
+**New in 1.1.0**
+
+- Only devices that answer during the scan are listed, no more devices that are not there
+- Checks every 30 seconds whether each device is still connected
+- Shows the name of the computer you are using
+- Icons in the Start menu and on the Windows desktop
 
 **Important:** download the program with Google Chrome or Opera only, not with Microsoft Edge. Edge may hold back the file because it is new and has no paid signature.
 
