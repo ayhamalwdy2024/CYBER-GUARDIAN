@@ -11,6 +11,8 @@ ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 def assess(devices):
     found = []
     for d in devices:
+        if not d["online"]:
+            continue
         ports = {p["port"] for p in d["ports"]}
         for port in sorted(ports):
             if port in RULES:

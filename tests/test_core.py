@@ -1,4 +1,5 @@
 """Checks translations, validation and a real scan of a test service. Run: python3 -m unittest discover tests"""
+import ipaddress
 import json
 import re
 import sys
@@ -95,22 +96,66 @@ class Scanning(unittest.TestCase):
             raise TimeoutError
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(scanner.socket, "create_connection", connect), \
-                mock.patch.object(scanner, "arp_table", lambda: {"192.168.77.5": "3C:EF:8C:00:00:01"}), \
+                mock.patch.object(scanner, "link_layer", lambda *a: {"192.168.77.5": "3C:EF:8C:00:00:01"}), \
                 mock.patch.object(scanner, "onvif_hosts", lambda s: set()), \
-                mock.patch.object(scanner, "local_ip", lambda: None), \
+                mock.patch.object(scanner, "this_computer", lambda: {
+                    "name": "pc", "ip": "192.168.77.9", "net": ipaddress.ip_network("192.168.77.0/28")}), \
                 mock.patch.object(scanner, "hostname", lambda ip: ""):
             store = Store(folder)
             store.update_settings({"range": "192.168.77.0/28"})
             s = scanner.Scanner(store)
             s._run(scanner.parse_range("192.168.77.0/28"), store.settings)
-            [d] = store.data["devices"]
+            [d, own] = store.data["devices"]
+            self.assertEqual((own["hostname"], own["self"], own["known"], d["self"]), ("pc", True, True, False))
             self.assertEqual((d["ip"], d["type"], d["vendor"], d["camera"]["confidence"]),
                              ("192.168.77.5", "camera", "Dahua", "high"))
             self.assertIn("rtsp", {f["code"] for f in store.data["findings"]})
             s.set_known(d["ip"], True)
             self.assertNotIn("unknown", {f["code"] for f in store.data["findings"]})
             self.assertEqual(Store(folder).data["devices"][0]["ip"], "192.168.77.5")
+            # The device leaves: one missing answer is not enough, two are.
+            store.update_settings({"consent": True})
+            with mock.patch.object(scanner, "link_layer", lambda *a: {}):
+                s.check(False)
+                self.assertTrue(store.data["devices"][0]["online"])
+                s.check(False)
+                self.assertFalse(store.data["devices"][0]["online"])
+                self.assertEqual(store.data["findings"], [])
+            s.check(True)
+            self.assertTrue(store.data["devices"][0]["online"])
+            self.assertEqual(len(store.data["devices"]), 2)
+            # Other hardware on the same address is a different device.
+            with mock.patch.object(scanner, "link_layer", lambda *a: {"192.168.77.5": "AA:BB:CC:00:00:02"}):
+                s.check(False)
+            self.assertEqual(store.data["devices"][0]["mac"], "AA:BB:CC:00:00:02")
         server.close()
+
+    def test_old_results_are_dropped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "state.json").write_text('{"devices": [{"ip": "1"}], "known": ["A"], "score": 5}')
+            data = Store(folder).data
+            self.assertEqual((data["devices"], data["known"], data["score"]), ([], ["A"], None))
+
+    def test_proxy_answers_are_not_devices(self):
+        found = {f"192.168.77.{i}": "AA:AA:AA:00:00:01" for i in range(1, 15)}
+        me = {"name": "pc", "ip": "", "net": None}
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(scanner, "probe", lambda ip, p, t: ("open", 1.0) if (ip, p) == ("192.168.77.1", 80) else ("filtered", None)), \
+                mock.patch.object(scanner, "onvif_hosts", lambda s: set()), \
+                mock.patch.object(scanner, "exchange", lambda *a: ""), \
+                mock.patch.object(scanner, "hostname", lambda ip: ""):
+            store = Store(folder)
+            devices, _ = scanner.Scanner(store)._inspect(found, me, store.settings, scanner.parallel, lambda: False)
+            self.assertEqual([d["ip"] for d in devices], ["192.168.77.1"])
+
+    def test_names(self):
+        msg = (b"\0\1\x84\0\0\1\0\1\0\0\0\0\x019\4arpa\0\0\x0c\0\1\xc0\x0c\0\x0c\0\1\0\0\0\x09\0\x0d"
+               b"\5phone\5local\0")
+        self.assertEqual(scanner.parse_pointer(msg), "phone")
+        for i in range(len(msg)):  # damaged answers must not crash
+            scanner.parse_pointer(msg[:i])
+        names = b"\0" * 56 + b"\2WORKGROUP      \0\x80\0LAPTOP-7       \0\4\0"
+        self.assertEqual(scanner.parse_netbios(names), "LAPTOP-7")
 
     def test_language_is_remembered(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -120,7 +165,7 @@ class Scanning(unittest.TestCase):
             self.assertEqual(Store(folder).settings["language"], "ar")
 
     def test_score(self):
-        d = {"ip": "1", "known": True, "ports": [{"port": 23}, {"port": 80}]}
+        d = {"ip": "1", "known": True, "online": True, "ports": [{"port": 23}, {"port": 80}]}
         findings, score = assess([d])
         self.assertEqual([f["code"] for f in findings], ["telnet", "http"])
         self.assertEqual(score, 83)

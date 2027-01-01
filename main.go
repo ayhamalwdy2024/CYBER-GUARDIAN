@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,12 +15,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 //go:embed web/index.html web/*.css web/*.js web/icon.png web/fonts/*.ttf locales/*.json
 var files embed.FS
@@ -101,21 +103,22 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.store.mu.Lock()
 		lang := s.store.Settings.Language
 		s.store.mu.Unlock()
-		body = []byte(strings.NewReplacer("%TOKEN%", s.token, "%LANG%", lang).Replace(string(body)))
+		body = []byte(strings.NewReplacer("%TOKEN%", s.token, "%LANG%", lang, "%VERSION%", version).Replace(string(body)))
 	}
 	s.send(w, 200, kinds[filepath.Ext(path)], body)
 }
 
 func (s *server) snapshot() map[string]any {
-	online := localIP() != ""
+	me := thisComputer()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	d := s.store.Data
 	// Encoded while locked, because a scan changes the same lists.
 	out, _ := json.Marshal(map[string]any{"devices": d.Devices, "findings": d.Findings, "notes": d.Notes,
 		"history": d.History, "score": d.Score, "range": d.Range, "ports": d.Ports,
-		"settings": s.store.Settings, "scan": s.scan.state, "online": online, "version": version,
-		"portable": true, "profiles": map[string]int{"quick": len(quickPorts), "full": len(services)}})
+		"settings": s.store.Settings, "scan": s.scan.state, "online": me.IP != "", "self": me,
+		"checked": s.scan.checked, "version": version,
+		"portable": runtime.GOOS == "windows", "profiles": map[string]int{"quick": len(quickPorts), "full": len(services)}})
 	return map[string]any{"raw": json.RawMessage(out)}
 }
 
@@ -156,6 +159,14 @@ func (s *server) api(w http.ResponseWriter, r *http.Request, name string) {
 	case "known":
 		known, _ := body["known"].(bool)
 		err = s.store.setKnown(text("ip"), known)
+	case "icons":
+		on, _ := body["on"].(bool)
+		if err = setIcons(on); err != nil {
+			fmt.Fprintln(os.Stderr, "icons:", err)
+			err = &appError{Code: "icons"}
+		} else {
+			err = s.store.updateSettings(map[string]any{"icons": map[bool]string{true: "on", false: "off"}[on]})
+		}
 	case "read":
 		err = s.store.change(func(d *Data) {
 			for i := range d.Notes {
@@ -189,7 +200,7 @@ func alreadyRunning(url string) bool {
 	}
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	return strings.Contains(string(body), "<title>Cyber Guardian</title>")
+	return strings.Contains(string(body), `data-version="`+version+`"`) // an older version is left alone
 }
 
 func main() {
@@ -219,16 +230,40 @@ func main() {
 	url := "http://" + s.host
 	fmt.Println("Cyber Guardian", version, url)
 	go func() { fatal((&http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}).Serve(listener)) }()
+	// Background checks stop shortly after the window has been closed.
+	go s.scan.watch(func() bool { return *noWindow || s.idle.Load() < 30 })
 	if *noWindow {
 		select {}
 	}
 	openWindow(url, store.folder)
+	go firstStart(store)
 	// The open window asks every few seconds. When it has been closed, the program ends by itself.
 	// Counting ticks instead of comparing clocks keeps it alive after the computer wakes up.
 	for range time.Tick(time.Second) {
 		if s.idle.Add(1) > 90 {
 			return
 		}
+	}
+}
+
+// firstStart puts the program into the Start menu and on the desktop once. Later starts only refresh the copy
+// behind these icons, so an icon the user has deleted does not come back.
+func firstStart(store *Store) {
+	store.mu.Lock()
+	icons := store.Settings.Icons
+	store.mu.Unlock()
+	if runtime.GOOS != "windows" || icons == "off" {
+		return
+	}
+	var err error
+	if icons == "on" {
+		err = refreshCopy()
+	} else if err = setIcons(true); err == nil {
+		err = errors.Join(store.updateSettings(map[string]any{"icons": "on"}),
+			store.change(func(d *Data) { addNote(d, "icons", "info", nil) }))
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "icons:", err)
 	}
 }
 

@@ -3,8 +3,10 @@
 import argparse
 import json
 import secrets
+import socket
 import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +31,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 class Handler(BaseHTTPRequestHandler):
     store = scanner = token = hosts = None
+    asked = 0  # when the open page last asked for something
 
     def log_message(self, *args):
         pass
@@ -54,10 +57,12 @@ class Handler(BaseHTTPRequestHandler):
         return not api or secrets.compare_digest(self.headers.get("X-Token") or "", self.token)
 
     def snapshot(self):
+        me = {"name": socket.gethostname(), "ip": local_ip() or ""}
         with self.store.lock:
             return {**{k: v for k, v in self.store.data.items() if k != "known"},
                     "settings": self.store.settings, "scan": self.scanner.state,
-                    "online": bool(local_ip()), "version": __version__,
+                    "online": bool(me["ip"]), "self": {"name": me["name"], "ip": me["ip"]},
+                    "checked": self.scanner.checked, "version": __version__,
                     "profiles": {k: len(v) for k, v in PROFILES.items()}}
 
     def handle_api(self, work):
@@ -77,6 +82,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(path.startswith("/api/")):
             return self.reply(403, {"error": "unknown", "params": {}})
         if path == "/api/state":
+            Handler.asked = time.monotonic()
             return self.handle_api(self.snapshot)
         if path == "/api/traffic":
             return self.handle_api(lambda: {"counters": monitor.counters()})
@@ -86,7 +92,8 @@ class Handler(BaseHTTPRequestHandler):
         body = (ROOT / name).read_bytes()
         if path == "/":
             body = body.replace(b"%TOKEN%", self.token.encode()).replace(
-                b"%LANG%", self.store.settings["language"].encode())
+                b"%LANG%", self.store.settings["language"].encode()).replace(
+                b"%VERSION%", __version__.encode())
         self.reply(200, body, kind)
 
     def do_POST(self):
@@ -139,6 +146,8 @@ def main():
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except OSError:
         sys.exit(f"Port {args.port} is in use. Try: python3 app.py --port {args.port + 1}")
+    threading.Thread(target=Handler.scanner.watch, daemon=True,
+                     args=(lambda: time.monotonic() - Handler.asked < 90,)).start()
     url = f"http://127.0.0.1:{args.port}"
     print(f"Cyber Guardian {__version__}: {url}  (Ctrl+C to quit)", flush=True)
     if not args.no_browser:

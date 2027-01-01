@@ -4,12 +4,14 @@ package main
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func hideConsole(*exec.Cmd) {}
@@ -26,6 +28,38 @@ func findBrowser() string {
 	}
 	return ""
 }
+
+// linkLayer returns the addresses that answer ARP right now. Linux tests a remembered address again
+// when it is used: after about nine seconds, devices that are gone have lost their entry.
+func linkLayer(ips []string, run runner, stopped func() bool) map[string]string {
+	if _, err := os.ReadFile("/proc/net/arp"); err != nil {
+		return nil
+	}
+	run("discover", len(ips), 64, func(i int) {
+		if c, err := net.Dial("udp4", net.JoinHostPort(ips[i], "9")); err == nil {
+			c.Write([]byte{0})
+			c.Close()
+		}
+	})
+	for range 19 {
+		if stopped() {
+			return map[string]string{}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile("/proc/net/arp")
+	table, found := parseARP(string(raw)), map[string]string{}
+	for _, ip := range ips {
+		if mac := table[ip]; mac != "" {
+			found[ip] = mac
+		}
+	}
+	return found
+}
+
+func setIcons(bool) error { return errors.ErrUnsupported }
+
+func refreshCopy() error { return nil }
 
 func openDefault(address string) { _ = exec.Command("xdg-open", address).Start() }
 

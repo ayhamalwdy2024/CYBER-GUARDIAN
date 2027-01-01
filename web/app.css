@@ -68,6 +68,8 @@ main { padding: 26px 28px 48px; max-width: 1320px; width: 100%; }
 .card .empty { border: 0; background: none; padding: 16px 0; }
 .tag { display: inline-block; flex: none; white-space: nowrap; font-size: 13.5px; line-height: 1.5; padding: 2px 10px; border-radius: 6px; background: #2a2c31; color: #d8d2c3; }
 .tag.high { background: #4a1a16; color: #ffb3aa; } .tag.medium { background: #42300f; color: #ffd28a; } .tag.ok { background: #123523; color: #93e6b6; } .tag.low { background: #322f22; color: #e4d6a8; }
+.tag.self { background: var(--metal); color: #17130a; font-weight: 700; } .ip { white-space: nowrap; } .stack { display: flex; flex-wrap: wrap; gap: 6px; } .stack .tag { margin: 0; } .stack small { width: 100%; }
+.tag + .tag { margin-inline-start: 6px; } .selfline { display: flex; align-items: center; gap: 10px; color: var(--gold); } .selfline small { display: inline; margin-inline-start: 6px; } .watch { margin-block-end: 12px; } .hint { margin-block-start: 12px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; } .chip { background: #2a2518; color: #f0d48b; border-radius: 6px; padding: 1px 9px; font-size: 14px; }
 .list { list-style: none; margin: 0; padding: 0; } .list li + li { border-block-start: 1px solid var(--rule); }
 .row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 4px; background: none; border: 0; text-align: start; line-height: 1.5; } .row:hover { background: var(--raised); } .row .ico { width: 16px; color: var(--soft); }

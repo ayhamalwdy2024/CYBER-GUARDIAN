@@ -5,8 +5,8 @@ const Demo = (() => {
   const names = { 21: 'FTP', 22: 'SSH', 23: 'Telnet', 53: 'DNS', 80: 'HTTP', 443: 'HTTPS', 445: 'SMB',
     554: 'RTSP', 631: 'IPP', 1883: 'MQTT', 3389: 'RDP', 9100: 'JetDirect' };
   const device = (ip, hostname, type, vendor, ports, known, rtt, camera = null) => ({
-    ip, hostname, type, vendor, known, rtt, camera, mac: `02:00:00:00:00:${Number(ip.split('.')[3]).toString(16).padStart(2, '0').toUpperCase()}`,
-    ports: ports.map(p => ({ port: p, service: names[p] })), first: now - 86400 * 9, last: now - 240 });
+    ip, hostname, type, vendor, known, rtt, camera, online: true, self: false, mac: `${ip.endsWith('.73') ? '02:00:00:00:00' : '00:00:5E:00:53'}:${Number(ip.split('.')[3]).toString(16).padStart(2, '0').toUpperCase()}`,
+    ports: ports.map(p => ({ port: p, service: names[p] })), first: now - 86400 * 9, last: now - 5 });
   const devices = [
     device('192.168.1.1', 'router.home', 'router', '', [53, 80, 443], true, 1.8),
     device('192.168.1.12', 'office-pc', 'computer', '', [445, 3389], true, 3.2),
@@ -19,6 +19,8 @@ const Demo = (() => {
       confidence: 'medium', evidence: [{ code: 'rtsp', params: { port: 554 } }] }),
     device('192.168.1.73', '', 'unknown', '', [], false, 34),
   ];
+  devices[1].self = true;
+  Object.assign(devices[3], { online: false, last: now - 5400 });
   const weight = { high: 15, medium: 6, low: 2, info: 0 };
   const f = (code, severity, ip, port) => ({ code, severity, ip, port });
   const fixed = [
@@ -28,13 +30,14 @@ const Demo = (() => {
     f('http', 'low', '192.168.1.20', 80)];
   const note = (id, code, level, params, ago, read) => ({ id, code, level, params, time: now - ago, read });
   const state = {
-    devices, findings: [], score: 0, range: '192.168.1.0/24', ports: { open: 20, closed: 69, filtered: 9 },
-    notes: [note(5, 'done', 'info', { n: 7 }, 240, false), note(4, 'risk', 'high', { ip: '192.168.1.58', port: 23 }, 241, false),
+    devices, findings: [], score: 0, range: '192.168.1.0/24', ports: { open: 16, closed: 59, filtered: 9 },
+    notes: [note(5, 'done', 'info', { n: 6 }, 240, false), note(4, 'risk', 'high', { ip: '192.168.1.58', port: 23 }, 241, false),
       note(3, 'camera', 'medium', { ip: '192.168.1.58' }, 242, false), note(2, 'newdevice', 'info', { ip: '192.168.1.73' }, 243, true),
       note(1, 'newdevice', 'info', { ip: '192.168.1.58' }, 244, true)],
-    history: [[240, 7, 20, 51], [86400, 5, 17, 74], [172800, 5, 18, 68]].map(([ago, d, o, s]) =>
+    history: [[240, 6, 16, 51], [86400, 5, 17, 74], [172800, 5, 18, 68]].map(([ago, d, o, s]) =>
       ({ time: now - ago, duration: 11.4, devices: d, open: o, score: s })),
-    scan: { running: false, phase: '', done: 0, total: 0 }, online: true, version: '1.0.0',
+    scan: { running: false, phase: '', done: 0, total: 0 }, online: true, version: '1.1.0',
+    self: { name: 'office-pc', ip: '192.168.1.12' }, checked: now - 5,
     profiles: { quick: 14, full: 27 },
   };
   function assess() {
@@ -51,7 +54,7 @@ const Demo = (() => {
     code, level: 'info', params, time: Date.now() / 1000, read: false });
   const actions = {
     scan() {
-      const began = Date.now() / 1000, phases = [['discover', 254], ['ports', 98], ['identify', 7]];
+      const began = Date.now() / 1000, phases = [['discover', 254], ['ports', 84], ['identify', 6]];
       let p = 0;
       state.scan = { running: true, phase: phases[0][0], done: 0, total: phases[0][1] };
       timer = setInterval(() => {
@@ -61,11 +64,11 @@ const Demo = (() => {
         if (++p < phases.length) { state.scan = { running: true, phase: phases[p][0], done: 0, total: phases[p][1] }; return; }
         end();
         state.devices = devices;
-        state.devices.forEach(d => { d.last = Date.now() / 1000; });
-        state.ports = { open: 20, closed: 69, filtered: 9 };
-        state.history.unshift({ time: began, duration: Date.now() / 1000 - began, devices: 7, open: 20, score: 0 });
+        state.devices.forEach(d => { if (d.online) d.last = Date.now() / 1000; });
+        state.ports = { open: 16, closed: 59, filtered: 9 };
+        state.history.unshift({ time: began, duration: Date.now() / 1000 - began, devices: 6, open: 16, score: 0 });
         assess();
-        addNote('done', { n: 7 });
+        addNote('done', { n: 6 });
       }, 250);
     },
     stop() { end(); addNote('stopped'); },

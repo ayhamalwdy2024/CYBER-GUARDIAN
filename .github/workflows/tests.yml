@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "update-**"]
   pull_request:
 
 permissions:
@@ -37,3 +37,16 @@ jobs:
       - name: Build and start the program
         shell: pwsh
         run: ./packaging/check-windows.ps1
+
+  # Two real devices on a small virtual network. One of them leaves.
+  network:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: go build -o /tmp/guardian .
+      - run: sudo bash tests/network.sh /tmp/guardian --no-browser
+      - run: sudo bash tests/network.sh python3 app.py --no-browser

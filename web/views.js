@@ -21,6 +21,17 @@ const link = route => `<a class="more" href="#${route}">${th('act.viewall')}${ic
 const empty = (title, body, action = '') => `<div class="empty"><h3>${th(title)}</h3><p>${th(body)}</p>${action}</div>`;
 const sev = s => `<span class="tag ${s}">${th(`sev.${s}`)}</span>`;
 const known = d => `<span class="tag ${d.known ? 'ok' : 'medium'}">${th(d.known ? 'dev.known' : 'dev.new')}</span>`;
+const online = d => `<span class="tag ${d.online ? 'ok' : ''}">${th(d.online ? 'dev.online' : 'dev.offline')}</span>`;
+const mine = d => d.self ? `<span class="tag self">${th('dev.self')}</span>` : '';
+/* The second hex digit shows an address the device made up itself. */
+const hidden = d => !d.self && /^.[26AE]/.test(d.mac);
+const vendor = d => hidden(d) ? `<span class="muted">${th('dev.private')}</span>` : value(d.vendor);
+const connected = s => s.devices.filter(d => d.online);
+/* This computer first, then connected devices, each in address order. */
+const sorted = s => [...s.devices].sort((a, b) => b.self - a.self || b.online - a.online);
+const selfLine = s => s.self?.ip ? `<p class="selfline">${icon('devices')}<span>${th('dev.self.line', { name: s.self.name })} <small>${bdi(s.self.ip)}</small></span></p>` : '';
+const clock = seconds => new Intl.DateTimeFormat(I18N.current.locale, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(seconds * 1000));
+const watchLine = s => !s.settings.watch ? th('dev.watch.off') : s.checked ? th('dev.watch', { time: clock(s.checked) }) : '';
 const services = d => d.ports.length ? `<span class="chips">${[...new Set(d.ports.map(p => p.service))].slice(0, 4).map(s => `<span class="chip">${bdi(s)}</span>`).join('')}</span>`
   : `<span class="muted">${th('dev.noports')}</span>`;
 const value = v => v ? bdi(v) : `<span class="muted">${th('dev.novalue')}</span>`;
@@ -47,21 +58,21 @@ const VIEWS = {
     const lv = level(s), p = s.ports, sum = p.open + p.closed + p.filtered;
     const status = s.scan.running ? 'scanning' : s.online ? 'ready' : 'offline';
     const counts = {};
-    s.devices.forEach(d => new Set(d.ports.map(x => x.service)).forEach(n => { counts[n] = (counts[n] || 0) + 1; }));
+    connected(s).forEach(d => new Set(d.ports.map(x => x.service)).forEach(n => { counts[n] = (counts[n] || 0) + 1; }));
     const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5);
     const strip = `<div class="strip">
       <div><span>${th('dash.status')}</span><b class="${status === 'offline' ? 'bad' : 'good'}">${th(`dash.status.${status}`)}</b></div>
-      <div><span>${th('dash.devices')}</span><b>${num(s.devices.length)}</b></div>
+      <div><span>${th('dash.devices')}</span><b>${num(connected(s).length)}</b></div>
       <div><span>${th('dash.openports')}</span><b>${num(p.open)}</b></div>
       <div><span>${th('dash.level')}</span><b class="${levelClass[lv]}">${th(`level.${lv}`)}</b></div>${scanButton(s)}</div>${progress(s)}`;
     const none = empty('dash.empty', 'dash.empty.body');
-    return strip + `<div class="grid">
+    return selfLine(s) + strip + `<div class="grid">
       ${card('dash.ports', sum ? ring(p, sum) : none, 'c1')}
       ${card('dash.traffic', trafficBox(), 'c2', link('monitor'))}
       ${card('dash.services', top.length ? `<div class="bars">${top.map(([n, c]) => `<div><span>${bdi(n)}</span>
-        <div class="track"><div style="width:${100 * c / s.devices.length}%"></div></div><b>${esc(plural('count.devices', c))}</b></div>`).join('')}</div>` : none, 'c1')}
-      ${card('dash.recent', s.devices.length ? `<ul class="list">${[...s.devices].sort((a, b) => b.first - a.first || a.known - b.known).slice(0, 4).map(d => `<li><button type="button" class="row" data-act="device" data-ip="${esc(d.ip)}">
-        <span class="grow"><strong>${bdi(d.hostname || d.ip)}</strong><small>${th(`type.${d.type}`)}${d.hostname ? ` · ${bdi(d.ip)}` : ''}</small></span>${known(d)}</button></li>`).join('')}</ul>` : none, 'c1', link('devices'))}
+        <div class="track"><div style="width:${100 * c / connected(s).length}%"></div></div><b>${esc(plural('count.devices', c))}</b></div>`).join('')}</div>` : none, 'c1')}
+      ${card('dash.recent', connected(s).length ? `<ul class="list">${connected(s).sort((a, b) => b.first - a.first || a.known - b.known).slice(0, 4).map(d => `<li><button type="button" class="row" data-act="device" data-ip="${esc(d.ip)}">
+        <span class="grow"><strong>${bdi(d.hostname || d.ip)}</strong><small>${th(`type.${d.type}`)}${d.hostname ? ` · ${bdi(d.ip)}` : ''}</small></span>${d.self ? mine(d) : known(d)}</button></li>`).join('')}</ul>` : none, 'c1', link('devices'))}
       ${card('dash.alerts', s.findings.length ? `<ul class="list">${s.findings.slice(0, 4).map(findingItem).join('')}</ul>`
         : s.score === null ? none : empty('sec.none', 'sec.none.body'), 'c2', link('security'))}
       ${card('dash.stats', '<div id="totals" class="totals"></div>', 'c1')}</div>`;
@@ -69,27 +80,28 @@ const VIEWS = {
 
   devices(s) {
     const q = UI.query.trim().toLowerCase();
-    const list = s.devices.filter(d => !q || [d.ip, d.hostname, d.vendor, d.mac, t(`type.${d.type}`)].some(v => v.toLowerCase().includes(q)));
+    const list = sorted(s).filter(d => !q || [d.ip, d.hostname, d.vendor, d.mac, t(`type.${d.type}`)].some(v => v.toLowerCase().includes(q)));
     const d = UI.draft;
-    return `<p class="lead">${th('dev.lead')}</p>
+    return `<p class="lead">${th('dev.lead')}</p>${selfLine(s)}
       ${card('set.scan', `<div class="form two">
         <label for="range">${th('dev.range')}<input id="range" data-draft="range" dir="ltr" value="${esc(d.range)}" placeholder="192.168.1.0/24" autocomplete="off" spellcheck="false">
         <small>${th('dev.range.hint', { example: '192.168.1.0/24' })}</small></label>
         <label for="profile">${th('dev.profile')}<select id="profile" data-draft="profile">${['quick', 'full'].map(p =>
           `<option value="${p}" ${d.profile === p ? 'selected' : ''}>${th(`dev.profile.${p}`, { n: num(s.profiles[p]) }).replace(/<\/?bdi[^>]*>/g, '')}</option>`).join('')}</select></label></div>
         <div class="actions">${scanButton(s)}${s.history[0] ? `<span class="muted">${th('scan.last', { time: when(s.history[0].time) })}</span>` : ''}</div>${progress(s)}`)}
-      ${card('rep.devices', s.devices.length ? `<input id="query" type="search" class="search" value="${esc(UI.query)}" placeholder="${esc(t('dev.search'))}" aria-label="${esc(t('dev.search'))}">
+      ${card('rep.devices', s.devices.length ? `<p class="muted watch" id="checked">${watchLine(s)}</p><input id="query" type="search" class="search" value="${esc(UI.query)}" placeholder="${esc(t('dev.search'))}" aria-label="${esc(t('dev.search'))}">
         ${list.length ? table(['dev.name', 'dev.ip', 'dev.type', 'dev.vendor', 'dev.services', 'dev.status', ''], list.map(x => [
-          x.hostname ? bdi(x.hostname) : `<span class="muted">${th('dev.noname')}</span>`, bdi(x.ip), th(`type.${x.type}`), value(x.vendor), services(x), known(x),
+          x.hostname ? bdi(x.hostname) : `<span class="muted">${th('dev.noname')}</span>`, `<span class="ip">${bdi(x.ip)}</span>`, th(`type.${x.type}`), vendor(x), services(x),
+          `<span class="stack">${online(x)}${x.self ? mine(x) : known(x)}${x.online ? '' : `<small>${th('dev.since', { time: when(x.last) })}</small>`}</span>`,
           btn('device', th('act.details'), 'small', `data-ip="${esc(x.ip)}"`)])) : `<p class="muted">${th('dev.nomatch')}</p>`}`
-        : empty('dash.empty', 'dash.empty.body'), '', `<span class="muted">${esc(plural('count.devices', s.devices.length))}</span>`)}`;
+        : empty('dash.empty', 'dash.empty.body'), '', `<span class="muted">${esc(plural('count.devices', connected(s).length))}</span>`)}`;
   },
 
   cameras(s) {
     const cams = s.devices.filter(d => d.camera);
     return `<p class="lead">${th('cam.lead')}</p>${s.score === null ? empty('dash.empty', 'dash.empty.body', scanButton(s)) + progress(s)
       : !cams.length ? empty('cam.none', 'cam.none.body') : `<p class="count">${esc(plural('count.cameras', cams.length))}</p><div class="cams">${cams.map(d => `<section class="card">
-        <div class="cardhead"><h2>${bdi(d.hostname || d.ip)}</h2>${known(d)}</div><p class="${d.camera.confidence === 'high' ? 'gold' : 'warn'}">${th(`cam.conf.${d.camera.confidence}`)}</p>
+        <div class="cardhead"><h2>${bdi(d.hostname || d.ip)}</h2>${d.online ? '' : online(d)}${known(d)}</div><p class="${d.camera.confidence === 'high' ? 'gold' : 'warn'}">${th(`cam.conf.${d.camera.confidence}`)}</p>
         <h3>${th('cam.why')}</h3><ul class="dots">${d.camera.evidence.map(e => `<li>${th(`cam.ev.${e.code}`, e.params)}</li>`).join('')}</ul>
         ${btn('device', th('act.details'), 'small', `data-ip="${esc(d.ip)}"`)}</section>`).join('')}</div><p class="muted">${th('cam.none.body')}</p>`}`;
   },
@@ -132,20 +144,22 @@ const VIEWS = {
       ${window.PREVIEW ? `<p class="muted">${th('rep.previewnote')}</p>` : ''}`;
   },
 
-  settings() {
+  settings(s) {
     const d = UI.draft;
     return card('set.lang', `<div class="langs" role="group" aria-label="${esc(t('set.lang'))}">${I18N.languages.map(l =>
         `<button type="button" id="set-${l.code}" data-act="lang" data-lang="${l.code}" lang="${l.code}" aria-pressed="${l === I18N.current}">${l.name}</button>`).join('')}</div><p class="muted">${th('set.lang.hint')}</p>`)
       + card('set.scan', `<div class="form"><label for="timeout">${th('set.timeout')}<select id="timeout" data-draft="timeout">${[300, 600, 1000, 2000].map(v =>
         `<option value="${v}" ${+d.timeout === v ? 'selected' : ''}>${esc(t('unit.ms', { n: num(v) }))}</option>`).join('')}</select><small>${th('set.timeout.hint')}</small></label>
+        <label class="check" for="watch"><input type="checkbox" id="watch" data-draft="watch" ${d.watch ? 'checked' : ''}><span>${th('set.watch')}<small>${th('set.watch.hint')}</small></span></label>
         ${window.PREVIEW ? '' : `<label class="check" for="demo"><input type="checkbox" id="demo" data-draft="demo" ${d.demo ? 'checked' : ''}><span>${th('set.demo')}<small>${th('set.demo.hint')}</small></span></label>`}</div>
         <div class="actions">${btn('save', th('act.save'), 'gold')}</div>`)
+      + (s.portable ? card('set.icons', `<p>${th('set.icons.hint')}</p><div class="actions">${btn('icons', th('act.icons'), '', 'data-v="1"')}${btn('icons', th('act.noicons'))}</div>`) : '')
       + card('set.data', `<p>${th('set.data.hint')}</p>${btn('askclear', th('act.clear'), 'danger')}`);
   },
 
   help(s) {
     if (s.portable) return `<p class="lead">${th('help.portable')}</p><section class="card"><h2>${bdi('Windows')}</h2>
-      <ul class="dots"><li>${th('help.portable.close')}</li><li>${th('help.portable.warn')}</li><li>${th('help.portable.data')}</li></ul></section>`;
+      <ul class="dots"><li>${th('help.portable.icons')}</li><li>${th('help.portable.close')}</li><li>${th('help.portable.warn')}</li><li>${th('help.portable.data')}</li></ul></section>`;
     const code = c => `<pre dir="ltr"><code>${esc(c)}</code></pre>`;
     return `<p class="lead">${th('help.lead')}</p><p>${th('help.unpack')}</p>
       <div class="cams">${[['Windows', 'windows', ''], ['Linux / Kali / macOS', 'linux', 'python3 app.py'], ['Termux', 'termux', 'pkg install python\npython app.py']].map(([name, key, cmd]) =>
@@ -207,13 +221,13 @@ const DIALOGS = {
     const d = s.devices.find(x => x.ip === ip);
     if (!d) return `<p>${th('dev.nomatch')}</p>${btn('close', th('act.close'))}`;
     const fs = s.findings.filter(f => f.ip === ip);
-    const facts = [['dev.ip', bdi(d.ip)], ['dev.name', value(d.hostname)], ['dev.type', th(`type.${d.type}`)], ['dev.vendor', value(d.vendor)], ['dev.mac', value(d.mac)],
+    const facts = [['dev.ip', bdi(d.ip)], ['dev.name', value(d.hostname)], ['dev.type', th(`type.${d.type}`)], ['dev.vendor', vendor(d)], ['dev.mac', value(d.mac)],
       ['dev.rtt', d.rtt === null ? value('') : th('unit.ms', { n: num(d.rtt, 1) })], ['dev.first', bdi(when(d.first))], ['dev.last', bdi(when(d.last))]];
-    return `<div class="cardhead"><h2>${th('dev.info')}</h2>${known(d)}<button type="button" class="iconbtn" data-act="close" aria-label="${esc(t('act.close'))}">${icon('close')}</button></div>
-      <dl class="facts">${facts.map(([k, v]) => `<div><dt>${th(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>
+    return `<div class="cardhead"><h2>${th('dev.info')}</h2>${online(d)}${d.self ? mine(d) : known(d)}<button type="button" class="iconbtn" data-act="close" aria-label="${esc(t('act.close'))}">${icon('close')}</button></div>
+      <dl class="facts">${facts.map(([k, v]) => `<div><dt>${th(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>${hidden(d) ? `<p class="muted hint">${th('dev.private.hint')}</p>` : ''}
       <h3>${th('dev.ports')}</h3>${d.ports.length ? `<p class="chips">${d.ports.map(p => `<span class="chip">${bdi(`${p.port} ${p.service}`)}</span>`).join('')}</p>` : `<p class="muted">${th('dev.noports')}</p>`}
       <h3>${th('dev.findings')}</h3>${fs.length ? fs.map(f => `<div class="mini">${sev(f.severity)}<div><strong>${th(`find.${f.code}.title`)}</strong><p>${th(`find.${f.code}.fix`)}</p></div></div>`).join('') : `<p class="muted">${th('sec.none')}</p>`}
-      <div class="actions">${btn('known', th(d.known ? 'act.untrust' : 'act.trust'), 'gold', `data-ip="${esc(ip)}" data-v="${d.known ? '' : '1'}"`)}</div>`;
+      ${d.self ? '' : `<div class="actions">${btn('known', th(d.known ? 'act.untrust' : 'act.trust'), 'gold', `data-ip="${esc(ip)}" data-v="${d.known ? '' : '1'}"`)}</div>`}`;
   },
   preview(s, { kind }) {
     return `<div class="cardhead"><h2>${th(`rep.${kind}`)}</h2><button type="button" class="iconbtn" data-act="close" aria-label="${esc(t('act.close'))}">${icon('close')}</button></div>

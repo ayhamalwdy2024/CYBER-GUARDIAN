@@ -14,7 +14,7 @@ async function request(path, body) {
   return path === 'pdf' ? response.blob() : response.json();
 }
 
-const previewSettings = { range: '', profile: 'quick', timeout: 600, demo: true, consent: false };
+const previewSettings = { range: '', profile: 'quick', timeout: 600, demo: true, consent: false, watch: true };
 /* Settings always go to the app. Everything else is simulated while sample data is on. */
 async function call(path, body) {
   if (window.PREVIEW) {
@@ -114,9 +114,13 @@ const ACTIONS = {
   askclear: () => open('clear'),
   async clear() { close(); await call('clear', {}); redraw(); toast('ok.cleared'); },
   async save() {
-    await call('settings', { timeout: +UI.draft.timeout, demo: !!UI.draft.demo });
+    await call('settings', { timeout: +UI.draft.timeout, demo: !!UI.draft.demo, watch: !!UI.draft.watch });
     UI.traffic = []; UI.counters = null; UI.previous = null;
     await call('state'); redraw(); toast('ok.saved');
+  },
+  async icons(el) {
+    UI.server = await request('icons', { on: !!el.dataset.v });
+    toast(el.dataset.v ? 'ok.icons' : 'ok.noicons');
   },
   filter(el) { UI.filter = el.dataset.f; renderView(); },
   pause() { UI.paused = !UI.paused; renderView(); },
@@ -161,9 +165,11 @@ async function poll() {
   clearTimeout(poll.timer);
   const before = UI.data, wasOffline = UI.offline;
   try { await call('state'); UI.offline = false; } catch { UI.offline = true; }
-  const s = UI.data, strip = d => JSON.stringify({ ...d, scan: [d.scan.running, d.scan.phase] });
+  const s = UI.data, strip = d => JSON.stringify({ ...d, checked: 0,
+    scan: [d.scan.running, d.scan.phase], devices: d.devices.map(x => ({ ...x, last: 0 })) });
   if (wasOffline !== UI.offline || strip(before) !== strip(s)) redraw();
-  else if (s.scan.running && $('scanbar')) {
+  else if ($('checked')) $('checked').innerHTML = watchLine(s);
+  if (s.scan.running && $('scanbar')) {
     $('scanbar').style.width = `${s.scan.total ? 100 * s.scan.done / s.scan.total : 0}%`;
     $('scantext').innerHTML = th('scan.progress', { done: num(s.scan.done), total: num(s.scan.total) });
   }

@@ -6,9 +6,10 @@ from pathlib import Path
 
 LANGUAGES = ("en", "ar", "de")
 DEFAULTS = {"language": "en", "range": "", "profile": "quick", "timeout": 600,
-            "demo": False, "consent": False}
+            "demo": False, "consent": False, "watch": True}
 EMPTY = {"devices": [], "findings": [], "notes": [], "history": [], "known": [],
-         "score": None, "range": "", "ports": {"open": 0, "closed": 0, "filtered": 0}}
+         "score": None, "range": "", "ports": {"open": 0, "closed": 0, "filtered": 0},
+         "format": 2}  # version 1 could contain devices that were never there
 
 
 class Store:
@@ -20,7 +21,10 @@ class Store:
         self.settings = {**DEFAULTS, **self._read("settings.json")}
         if self.settings["language"] not in LANGUAGES:
             self.settings["language"] = "en"
-        self.data = {**json.loads(json.dumps(EMPTY)), **self._read("state.json")}
+        saved = self._read("state.json")
+        if saved.get("format", 1) < EMPTY["format"]:
+            saved = {"known": saved.get("known", [])}
+        self.data = {**json.loads(json.dumps(EMPTY)), **saved}
 
     def _read(self, name):
         try:
@@ -50,7 +54,7 @@ class Store:
                 s["range"] = new["range"].strip()[:43]
             if type(new.get("timeout")) is int:
                 s["timeout"] = max(200, min(3000, new["timeout"]))
-            for key in ("demo", "consent"):
+            for key in ("demo", "consent", "watch"):
                 if isinstance(new.get(key), bool):
                     s[key] = new[key]
             self._write("settings.json", s)

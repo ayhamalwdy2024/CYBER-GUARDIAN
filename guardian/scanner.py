@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from .assess import assess
@@ -77,17 +78,18 @@ def probe(ip, port, timeout):
         return "filtered", None
 
 
-def arp_table():
-    table = {}
+def read_arp():
+    """Hardware addresses the system knows, or None when it hides them, as Android does."""
     try:
-        with open("/proc/net/arp", encoding="ascii") as f:
-            lines = f.read()
-    except OSError:
-        try:
-            lines = subprocess.run(["arp", "-a"], capture_output=True, timeout=10,
+        if sys.platform.startswith("linux"):
+            with open("/proc/net/arp", encoding="ascii") as f:
+                lines = f.read()
+        else:
+            lines = subprocess.run(["arp", "-a"], capture_output=True, timeout=30,
                                    **NO_WINDOW).stdout.decode("ascii", "replace")
-        except (OSError, subprocess.SubprocessError):
-            return table
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table = {}
     for line in lines.splitlines():
         ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
         mac = re.search(r"\b([0-9a-f]{1,2}(?:[:-][0-9a-f]{1,2}){5})\b", line, re.I)
@@ -96,6 +98,100 @@ def arp_table():
             if value not in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
                 table[ip[1]] = value
     return table
+
+
+def resolve_windows(ip):
+    """Asks by ARP. Windows first discards what it remembered (ResolveIpNetEntry2)."""
+    import ctypes
+    helper, address = ctypes.windll.iphlpapi, socket.inet_aton(ip)
+    row, index = ctypes.create_string_buffer(88), ctypes.c_ulong()
+    if helper.GetBestInterface(ctypes.c_ulong(int.from_bytes(address, "little")), ctypes.byref(index)):
+        return ""
+    row[0:2] = (2).to_bytes(2, "little")
+    row[4:8] = address
+    row[28:32] = index.value.to_bytes(4, "little")
+    if helper.ResolveIpNetEntry2(row, None) or int.from_bytes(row[72:76], "little") != 6:
+        return ""
+    mac = ":".join(f"{b:02X}" for b in row[40:46])
+    return "" if mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF") else mac
+
+
+def link_layer(ips, run, stopped):
+    """Returns the addresses that answer ARP right now, or None when the system hides them.
+    Linux tests a remembered address again when it is used: after about nine seconds,
+    devices that are gone have lost their entry."""
+    if sys.platform == "win32":
+        macs = run("discover", ips, lambda ip: "" if stopped() else resolve_windows(ip), 128)
+        return {ip: mac for ip, mac in zip(ips, macs) if mac}
+    if read_arp() is None:
+        return None
+
+    def nudge(ip):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.sendto(b"\0", (ip, 9))
+            except OSError:
+                pass
+    run("discover", ips, nudge, 64)
+    for _ in range(19):
+        if stopped():
+            return {}
+        time.sleep(0.5)
+    table = read_arp() or {}
+    return {ip: table[ip] for ip in ips if ip in table}
+
+
+def this_computer():
+    """Name, address and network of the computer the program runs on."""
+    ip, net = local_ip(), None
+    if ip:
+        net = ipaddress.ip_network(ip + "/24", strict=False)
+        try:  # the real size of the network, where the system tells it
+            out = subprocess.run(["ip", "-o", "-4", "addr"], capture_output=True, timeout=5,
+                                 **NO_WINDOW).stdout.decode("ascii", "replace")
+            size = re.search(re.escape(ip) + r"/(\d+)", out)
+            if size:
+                net = ipaddress.ip_network(f"{ip}/{size[1]}", strict=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"name": socket.gethostname(), "ip": ip or "", "net": net}
+
+
+def parallel(phase, jobs, work, workers=128):
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(work, jobs))
+
+
+def locate(hosts, me, timeout, run, stopped):
+    """Returns {address: hardware address} of the devices that answer right now.
+    Every device on the same network must answer ARP, even behind a firewall. So old entries the
+    system remembers, and routers or VPNs that answer for empty addresses, do not count."""
+    found, near, far = {}, [], []
+    direct = lambda ip: me["net"] is not None and ipaddress.ip_address(ip) in me["net"]
+    for ip in hosts:
+        if ip == me["ip"]:
+            found[ip] = ""
+        else:
+            (near if direct(ip) else far).append(ip)
+    if near:
+        answers = link_layer(near, run, stopped)
+        if answers is None:
+            far += near
+        else:
+            found.update(answers)
+
+    def find(ip):
+        for port in PROBE:
+            if stopped():
+                return
+            state, ms = probe(ip, port, timeout)
+            # Behind a router, a refusal can come from the router itself. Only an open port is proof.
+            if state == "open" or ms is not None and direct(ip):
+                found[ip] = ""
+                return
+    if far:
+        run("discover", far, find)
+    return found
 
 
 def exchange(ip, port, data, limit=8192):
@@ -194,11 +290,78 @@ def device_type(ip, ports, camera, vendor, net):
     return "unknown"
 
 
-def hostname(ip):
+def ask(ip, port, query):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(0.9)
+        try:
+            s.connect((ip, port))
+            s.send(query)
+            return s.recv(4096)
+        except OSError:
+            return b""
+
+
+def dns_name(msg, at):
+    """Reads a possibly compressed name. Returns it with the position after it."""
+    labels, end, jumps = [], None, 0
+    while True:
+        n = msg[at]
+        if n == 0:
+            return ".".join(labels), at + 1 if end is None else end
+        if n >= 0xC0:
+            jumps += 1
+            if jumps > 20:
+                raise ValueError
+            end = at + 2 if end is None else end
+            at = (n & 0x3F) << 8 | msg[at + 1]
+        else:
+            labels.append(msg[at + 1:at + 1 + n].decode("utf-8", "replace"))
+            at += 1 + n
+
+
+def parse_pointer(msg):
     try:
-        return socket.gethostbyaddr(ip)[0]
+        at = 12
+        for _ in range(int.from_bytes(msg[4:6], "big")):
+            at = dns_name(msg, at)[1] + 4
+        for _ in range(int.from_bytes(msg[6:8], "big")):
+            at = dns_name(msg, at)[1]
+            kind, size = int.from_bytes(msg[at:at + 2], "big"), int.from_bytes(msg[at + 8:at + 10], "big")
+            at += 10
+            if kind == 12:
+                name = dns_name(msg, at)[0]
+                return name[:-6] if name.endswith(".local") else name
+            at += size
+    except (IndexError, ValueError):
+        pass
+    return ""
+
+
+def parse_netbios(msg):
+    for i in range(msg[56] if len(msg) > 56 else 0):
+        entry = msg[57 + i * 18:75 + i * 18]
+        if len(entry) == 18 and entry[15] == 0 and not entry[16] & 0x80:  # not the workgroup
+            return entry[:15].decode("ascii", "replace").strip()
+    return ""
+
+
+def hostname(ip):
+    """Asks the router first, then the device itself: mDNS (Apple, Linux) and NetBIOS (Windows)."""
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+        if name != ip:
+            return name
     except OSError:
-        return ""
+        pass
+    head = b"\0\1\0\0\0\1\0\0\0\0\0\0"
+    labels = ip.split(".")[::-1] + ["in-addr", "arpa"]
+    query = head + b"".join(bytes([len(x)]) + x.encode() for x in labels) + b"\0\0\x0c\0\1"
+    return (parse_pointer(ask(ip, 5353, query))
+            or parse_netbios(ask(ip, 137, head + b"\x20CK" + b"A" * 30 + b"\0\0\x21\0\1")))
+
+
+CHECK_EVERY = 30  # seconds between two background checks
+KEEP_OFFLINE = 7 * 24 * 3600  # seconds a device stays listed after it was last seen
 
 
 class Scanner:
@@ -207,6 +370,9 @@ class Scanner:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.state = {"running": False, "phase": "", "done": 0, "total": 0}
+        self.round = 0  # grows with every scan, so an older background check never overwrites it
+        self.misses = {}  # unanswered background checks in a row
+        self.checked = 0
 
     def start(self):
         settings = dict(self.store.settings)
@@ -215,6 +381,7 @@ class Scanner:
                 raise AppError("running")
             net = parse_range(settings["range"])
             self.stop.clear()
+            self.round += 1
             self.state = {"running": True, "phase": "discover", "done": 0, "total": 0}
         threading.Thread(target=self._run, args=(net, settings), daemon=True).start()
 
@@ -228,8 +395,7 @@ class Scanner:
             with self.lock:
                 self.state["done"] += 1
             return result
-        with ThreadPoolExecutor(workers) as pool:
-            return list(pool.map(one, jobs))
+        return parallel(phase, jobs, one, workers)
 
     def note(self, code, level, **params):
         notes = self.store.data["notes"]
@@ -256,84 +422,133 @@ class Scanner:
             except OSError as error:
                 print("could not save results:", error, file=sys.stderr)
 
-    def _scan(self, net, settings, began):
-        timeout = settings["timeout"] / 1000
-        hosts = [str(h) for h in net.hosts()]
-        alive = {}
-
-        def find(ip):
-            for port in PROBE:
-                if self.stop.is_set():
-                    return
-                state, ms = probe(ip, port, timeout)
-                if ms is not None:
-                    alive[ip] = ms
-                    return
-        self._map("discover", hosts, find)
-        macs = arp_table()
-        members = set(hosts)
-        for ip in macs:  # answered on the cable, but ignored every port
-            if ip in members:
-                alive.setdefault(ip, None)
-        me = local_ip()
-        if me in members:
-            alive.setdefault(me, None)
-        if self.stop.is_set():
-            return
-
-        ips = sorted(alive, key=ipaddress.ip_address)
-        ports = PROFILES[settings["profile"]]
-        jobs = [(ip, port) for ip in ips for port in ports]
-        states = self._map("ports", jobs, lambda j: probe(j[0], j[1], timeout)[0])
-        if self.stop.is_set():
-            return
-        opened = {ip: [] for ip in ips}
+    def _inspect(self, found, me, settings, run, stopped):
+        """Checks the ports of the given devices and identifies them."""
+        ips, ports = sorted(found, key=ipaddress.ip_address), PROFILES[settings["profile"]]
+        timeout, jobs = settings["timeout"] / 1000, [(ip, port) for ip in ips for port in ports]
+        results = dict(zip(jobs, run("ports", jobs, lambda j: probe(j[0], j[1], timeout))))
         totals = {"open": 0, "closed": 0, "filtered": 0}
-        for (ip, port), state in zip(jobs, states):
-            totals[state] += 1
-            if state == "open":
-                opened[ip].append(port)
-
-        onvif = onvif_hosts(me)
-        old = {d["ip"]: d for d in self.store.data["devices"]}
-        known = set(self.store.data["known"])
+        if stopped():
+            return [], totals
+        shared = Counter(found.values())
+        opened = {ip: {p for p in ports if results[ip, p][0] == "open"} for ip in ips}
+        # One hardware address that answers for many addresses without any service is a proxy, not devices.
+        ips = [ip for ip in ips if opened[ip] or not found[ip] or shared[found[ip]] <= 8]
+        onvif = onvif_hosts(me["ip"])
 
         def identify(ip):
-            mac = macs.get(ip, "")
+            own, mac, now = ip == me["ip"], found[ip], time.time()
             vendor = VENDORS.get(mac[:8], "")
-            ports = set(opened[ip])
-            camera = camera_evidence(ip, ports, vendor, onvif)
-            before = old.get(ip, {})
-            same = before.get("mac", "") == mac
-            now = time.time()
-            return {"ip": ip, "mac": mac, "vendor": vendor, "hostname": hostname(ip),
-                    "type": device_type(ip, ports, camera, vendor, net),
-                    "ports": [{"port": p, "service": SERVICES[p]} for p in sorted(ports)],
-                    "camera": camera, "known": (mac or ip) in known,
-                    "rtt": None if alive[ip] is None else round(alive[ip], 1),
-                    "first": before.get("first", now) if same else now, "last": now,
-                    "fresh": not before or not same}
-        devices = self._map("identify", ips, identify, 16)
-        if self.stop.is_set():
+            camera = None if own else camera_evidence(ip, opened[ip], vendor, onvif)
+            times = [results[ip, p][1] for p in ports if results[ip, p][1] is not None]
+            return {"ip": ip, "mac": mac, "vendor": vendor,
+                    "hostname": me["name"] if own else hostname(ip),
+                    "type": "computer" if own else device_type(ip, opened[ip], camera, vendor, None),
+                    "ports": [{"port": p, "service": SERVICES[p]} for p in sorted(opened[ip])],
+                    "camera": camera, "rtt": round(min(times), 1) if times else None,
+                    "first": now, "last": now, "online": True, "self": own}
+        devices = run("identify", ips, identify, 16)
+        for ip in ips:
+            for p in ports:
+                totals[results[ip, p][0]] += 1
+        return devices, totals
+
+    def _merge(self, fresh):
+        """Puts inspected devices into the list and announces those never seen before. A device keeps
+        its history when its address changes, because the hardware address stays the same."""
+        data, added, shared = self.store.data, [], Counter(d["mac"] for d in fresh)
+        for d in fresh:
+            def same(old):
+                return (bool(d["mac"]) and old["mac"] == d["mac"] and shared[d["mac"]] == 1
+                        or old["ip"] == d["ip"] and (old["mac"] == d["mac"] or d["self"]))
+            before = [old for old in data["devices"] if same(old)]
+            d["first"] = min([d["first"]] + [old["first"] for old in before])
+            d["known"] = d["self"] or (d["mac"] or d["ip"]) in data["known"]
+            data["devices"] = [old for old in data["devices"] if old["ip"] != d["ip"] and not same(old)] + [d]
+            if not before and not d["known"]:
+                added.append(d)
+        data["devices"].sort(key=lambda d: ipaddress.ip_address(d["ip"]))
+        data["findings"], data["score"] = assess(data["devices"])
+        for d in added:
+            self.note("newdevice", "info", ip=d["ip"])
+            if d["camera"]:
+                self.note("camera", "medium", ip=d["ip"])
+            for f in data["findings"]:
+                if f["ip"] == d["ip"] and f["severity"] == "high":
+                    self.note("risk", "high", ip=d["ip"], port=f["port"])
+
+    def _scan(self, net, settings, began):
+        me, stopped = this_computer(), self.stop.is_set
+        found = locate([str(h) for h in net.hosts()], me, settings["timeout"] / 1000, self._map, stopped)
+        if stopped():
             return
-        findings, score = assess(devices)
+        devices, totals = self._inspect(found, me, settings, self._map, stopped)
+        if stopped():
+            return
         with self.store.lock:
             data = self.store.data
-            for d in devices:
-                if d.pop("fresh") and not d["known"]:
-                    self.note("newdevice", "info", ip=d["ip"])
-                    if d["camera"]:
-                        self.note("camera", "medium", ip=d["ip"])
-                    for f in findings:
-                        if f["ip"] == d["ip"] and f["severity"] == "high":
-                            self.note("risk", "high", ip=d["ip"], port=f["port"])
+            # Devices that did not answer stay listed as not connected, but not forever.
+            data["devices"] = [{**d, "online": False} for d in data["devices"]
+                               if ipaddress.ip_address(d["ip"]) in net and time.time() - d["last"] < KEEP_OFFLINE
+                               and (not d["self"] or d["ip"] == me["ip"])]
+            self.misses, self.checked = {}, time.time()
+            self._merge(devices)
             self.note("done", "info", n=len(devices))
-            data.update(devices=devices, findings=findings, score=score, ports=totals,
-                        range=str(net))
+            data.update(ports=totals, range=str(net))
             data["history"].insert(0, {"time": began, "duration": round(time.time() - began, 1),
                                        "devices": len(devices), "open": totals["open"],
-                                       "score": score})
+                                       "score": data["score"]})
             del data["history"][50:]
+
+    def watch(self, active):
+        """Checks again and again which devices are still connected, while the app is open."""
+        # Results of an earlier day: one missing answer is enough.
+        self.misses = {d["ip"]: 1 for d in self.store.data["devices"]}
+        turn = 0
+        while True:
+            if active():
+                try:
+                    self.check(turn % 4 == 0)  # every fourth time it also looks for new devices
+                except Exception as error:
+                    print("check error:", repr(error), file=sys.stderr)
+            turn += 1
+            time.sleep(CHECK_EVERY)
+
+    def check(self, wide):
+        with self.store.lock:
+            data, settings, turn = self.store.data, dict(self.store.settings), self.round
+            known = {d["ip"]: dict(d) for d in data["devices"]}
+            if (self.state["running"] or data["score"] is None or settings["demo"]
+                    or not settings["watch"] or not settings["consent"]):
+                return
+            targets = set(known)
+            if wide and data["range"]:
+                targets |= {str(h) for h in ipaddress.ip_network(data["range"]).hosts()}
+        stopped = lambda: self.round != turn
+        me = this_computer()
+        seen = locate(sorted(targets, key=ipaddress.ip_address), me, settings["timeout"] / 1000,
+                      parallel, stopped) if me["ip"] else {}
+        # An address that now belongs to other hardware is a different device.
+        fresh = {ip: mac for ip, mac in seen.items() if ip not in known
+                 or known[ip]["mac"] != mac and ip != me["ip"] or known[ip]["self"] != (ip == me["ip"])}
+        devices, totals = self._inspect(fresh, me, settings, parallel, stopped) if fresh else ([], {})
+        with self.store.lock:
+            data = self.store.data
+            if stopped() or data["score"] is None:  # a scan or a reset came first
+                return
+            data["devices"] = [d for d in data["devices"] if not d["self"] or d["ip"] == me["ip"] or not me["ip"]]
+            for d in data["devices"]:
+                if d["ip"] in seen:
+                    d["online"], d["last"], self.misses[d["ip"]] = True, time.time(), 0
+                else:
+                    self.misses[d["ip"]] = self.misses.get(d["ip"], 0) + 1
+                    if self.misses[d["ip"]] >= 2:  # phones sometimes sleep through one check
+                        d["online"] = False
+            for k, n in totals.items():
+                data["ports"][k] += n
+            self.checked = time.time()
+            self._merge(devices)
+            self.store.save()
 
     def set_known(self, ip, value):
         with self.store.lock:

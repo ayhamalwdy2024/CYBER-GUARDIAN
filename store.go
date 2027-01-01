@@ -22,6 +22,8 @@ type Settings struct {
 	Timeout  int    `json:"timeout"`
 	Demo     bool   `json:"demo"`
 	Consent  bool   `json:"consent"`
+	Watch    bool   `json:"watch"`
+	Icons    string `json:"icons"` // "": not decided yet, "on" or "off"
 }
 type Port struct {
 	Port    int    `json:"port"`
@@ -47,7 +49,8 @@ type Device struct {
 	RTT      *float64 `json:"rtt"`
 	First    float64  `json:"first"`
 	Last     float64  `json:"last"`
-	fresh    bool
+	Online   bool     `json:"online"`
+	Self     bool     `json:"self"`
 }
 type Finding struct {
 	Code     string `json:"code"`
@@ -79,11 +82,14 @@ type Data struct {
 	Score    *int           `json:"score"`
 	Range    string         `json:"range"`
 	Ports    map[string]int `json:"ports"`
+	Format   int            `json:"format"`
 }
+
+const dataFormat = 2 // version 1 could contain devices that were never there
 
 func emptyData() Data {
 	return Data{Devices: []Device{}, Findings: []Finding{}, Notes: []Note{}, History: []Run{}, Known: []string{},
-		Ports: map[string]int{"open": 0, "closed": 0, "filtered": 0}}
+		Ports: map[string]int{"open": 0, "closed": 0, "filtered": 0}, Format: dataFormat}
 }
 
 // Store keeps settings and results in one folder on this computer.
@@ -106,7 +112,7 @@ func openStore() (*Store, error) {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{folder: folder, Settings: Settings{Language: "en", Profile: "quick", Timeout: 600}, Data: emptyData()}
+	s := &Store{folder: folder, Settings: Settings{Language: "en", Profile: "quick", Timeout: 600, Watch: true}, Data: emptyData()}
 	// A damaged file is ignored and the defaults stay.
 	if raw, err := os.ReadFile(filepath.Join(folder, "settings.json")); err == nil {
 		saved := s.Settings
@@ -119,7 +125,13 @@ func openStore() (*Store, error) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(folder, "state.json")); err == nil {
 		saved := emptyData()
+		saved.Format = 1
 		if json.Unmarshal(raw, &saved) == nil {
+			if saved.Format < dataFormat {
+				known := saved.Known
+				saved = emptyData()
+				saved.Known = known
+			}
 			s.Data = saved
 		}
 	}
@@ -169,6 +181,12 @@ func (s *Store) updateSettings(in map[string]any) error {
 	}
 	if v, ok := in["consent"].(bool); ok {
 		n.Consent = v
+	}
+	if v, ok := in["watch"].(bool); ok {
+		n.Watch = v
+	}
+	if v, ok := in["icons"].(string); ok && (v == "on" || v == "off") {
+		n.Icons = v
 	}
 	return s.write("settings.json", s.Settings)
 }

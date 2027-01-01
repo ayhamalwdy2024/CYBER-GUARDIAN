@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -45,6 +44,9 @@ var order = map[string]int{"high": 0, "medium": 1, "low": 2, "info": 3}
 func assess(devices []Device) ([]Finding, *int) {
 	out, score := []Finding{}, 100
 	for _, d := range devices {
+		if !d.Online {
+			continue
+		}
 		plain, secure := 0, false
 		for _, p := range d.Ports {
 			port := p.Port
@@ -168,16 +170,6 @@ func parseARP(text string) map[string]string {
 	return table
 }
 
-func arpTable() map[string]string {
-	if raw, err := os.ReadFile("/proc/net/arp"); err == nil {
-		return parseARP(string(raw))
-	}
-	cmd := exec.Command("arp", "-a")
-	hideConsole(cmd)
-	out, _ := cmd.Output()
-	return parseARP(string(out))
-}
-
 func exchange(ip string, port int, message string) string {
 	c, err := dial(ip, port, 2*time.Second)
 	if err != nil {
@@ -283,14 +275,6 @@ func deviceType(ports map[int]bool, camera *Camera, vendor string) string {
 	return "unknown"
 }
 
-func hostname(ip string) string {
-	names, err := net.LookupAddr(ip)
-	if err != nil || len(names) == 0 {
-		return ""
-	}
-	return strings.TrimSuffix(names[0], ".")
-}
-
 type Progress struct {
 	Running bool   `json:"running"`
 	Phase   string `json:"phase"`
@@ -300,9 +284,12 @@ type Progress struct {
 
 // Scanner shares the lock of its store.
 type Scanner struct {
-	store *Store
-	state Progress
-	stop  atomic.Bool
+	store   *Store
+	state   Progress
+	stop    atomic.Bool
+	round   int            // grows with every scan, so an older background check never overwrites it
+	misses  map[string]int // unanswered background checks in a row
+	checked float64
 }
 
 func (s *Scanner) running() bool {
@@ -315,7 +302,7 @@ func (s *Scanner) start() error {
 	s.store.mu.Lock()
 	settings := s.store.Settings
 	s.store.mu.Unlock()
-	net, err := parseRange(settings.Range)
+	network, err := parseRange(settings.Range)
 	if err != nil {
 		return err
 	}
@@ -325,16 +312,16 @@ func (s *Scanner) start() error {
 		return &appError{Code: "running"}
 	}
 	s.stop.Store(false)
+	s.round++
 	s.state = Progress{Running: true, Phase: "discover"}
-	go s.run(net, settings)
+	go s.run(network, settings)
 	return nil
 }
 
-// each runs jobs in parallel, counts progress and honours stop.
-func (s *Scanner) each(phase string, n, workers int, work func(int)) {
-	s.store.mu.Lock()
-	s.state = Progress{Running: true, Phase: phase, Total: n}
-	s.store.mu.Unlock()
+// runner does n jobs in parallel.
+type runner func(phase string, n, workers int, work func(int))
+
+func parallel(n, workers int, work func(int)) {
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range min(workers, max(n, 1)) {
@@ -342,12 +329,7 @@ func (s *Scanner) each(phase string, n, workers int, work func(int)) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				if !s.stop.Load() {
-					work(i)
-				}
-				s.store.mu.Lock()
-				s.state.Done++
-				s.store.mu.Unlock()
+				work(i)
 			}
 		}()
 	}
@@ -356,6 +338,23 @@ func (s *Scanner) each(phase string, n, workers int, work func(int)) {
 	}
 	close(jobs)
 	wg.Wait()
+}
+
+func quiet(_ string, n, workers int, work func(int)) { parallel(n, workers, work) }
+
+// each also counts progress and honours stop.
+func (s *Scanner) each(phase string, n, workers int, work func(int)) {
+	s.store.mu.Lock()
+	s.state = Progress{Running: true, Phase: phase, Total: n}
+	s.store.mu.Unlock()
+	parallel(n, workers, func(i int) {
+		if !s.stop.Load() {
+			work(i)
+		}
+		s.store.mu.Lock()
+		s.state.Done++
+		s.store.mu.Unlock()
+	})
 }
 
 func unixNow() float64 { return float64(time.Now().UnixMilli()) / 1000 }
@@ -372,7 +371,209 @@ func addNote(d *Data, code, level string, params map[string]any) {
 	d.Notes = d.Notes[:min(len(d.Notes), 100)]
 }
 
-func (s *Scanner) run(net netip.Prefix, settings Settings) {
+// Self is the computer the program runs on.
+type Self struct {
+	Name string `json:"name"`
+	IP   string `json:"ip"`
+	mac  string
+	net  netip.Prefix // addresses reachable without a router
+}
+
+var thisComputer = func() Self {
+	me := Self{IP: localIP()}
+	me.Name, _ = os.Hostname()
+	if me.IP == "" {
+		return me
+	}
+	cards, _ := net.Interfaces()
+	for _, card := range cards {
+		addrs, _ := card.Addrs()
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().String() == me.IP {
+				me.net, me.mac = p.Masked(), strings.ToUpper(card.HardwareAddr.String())
+			}
+		}
+	}
+	return me
+}
+
+// locate returns the devices that answer right now, with their hardware address where it is visible.
+// Every device on the same network must answer an address request (ARP), even behind a firewall. So the
+// old entries the system remembers, and routers or VPNs that answer for empty addresses, do not count.
+func locate(hosts []string, me Self, timeout time.Duration, run runner, stopped func() bool) map[string]string {
+	found := map[string]string{}
+	var near, far []string
+	for _, ip := range hosts {
+		if a, err := netip.ParseAddr(ip); ip == me.IP {
+			found[ip] = me.mac
+		} else if err == nil && me.net.IsValid() && me.net.Contains(a) {
+			near = append(near, ip)
+		} else {
+			far = append(far, ip)
+		}
+	}
+	if len(near) > 0 {
+		answers := linkLayer(near, run, stopped)
+		if answers == nil { // the system hides this information, as Android does
+			far = append(far, near...)
+		}
+		for ip, mac := range answers {
+			found[ip] = mac
+		}
+	}
+	var mu sync.Mutex
+	if len(far) > 0 {
+		run("discover", len(far), 128, func(i int) {
+			a, _ := netip.ParseAddr(far[i])
+			direct := me.net.IsValid() && me.net.Contains(a)
+			for _, port := range probePorts {
+				if stopped() {
+					return
+				}
+				// Behind a router, a refusal can come from the router itself. Only an open port is proof.
+				if state, ms := probe(far[i], port, timeout); state == "open" || ms != nil && direct {
+					mu.Lock()
+					found[far[i]] = ""
+					mu.Unlock()
+					return
+				}
+			}
+		})
+	}
+	return found
+}
+
+// inspect checks the ports of the given devices and identifies them.
+func inspect(found map[string]string, me Self, settings Settings, run runner, stopped func() bool) ([]Device, map[string]int) {
+	timeout, ips := time.Duration(settings.Timeout)*time.Millisecond, sortedIPs(found)
+	ports := quickPorts
+	if settings.Profile == "full" {
+		ports = nil
+		for p := range services {
+			ports = append(ports, p)
+		}
+		slices.Sort(ports)
+	}
+	states, times := make([]string, len(ips)*len(ports)), make([]*float64, len(ips)*len(ports))
+	run("ports", len(states), 128, func(i int) {
+		states[i], times[i] = probe(ips[i/len(ports)], ports[i%len(ports)], timeout)
+	})
+	totals := map[string]int{"open": 0, "closed": 0, "filtered": 0}
+	if stopped() {
+		return nil, totals
+	}
+	shared := map[string]int{}
+	for _, mac := range found {
+		shared[mac]++
+	}
+	onvif, devices := onvifHosts(me.IP), make([]*Device, len(ips))
+	var mu sync.Mutex
+	run("identify", len(ips), 16, func(i int) {
+		ip, mac, open, list := ips[i], found[ips[i]], map[int]bool{}, []Port{}
+		var rtt *float64
+		count := map[string]int{}
+		for j, p := range ports {
+			state, ms := states[i*len(ports)+j], times[i*len(ports)+j]
+			count[state]++
+			if state == "open" {
+				open[p] = true
+				list = append(list, Port{p, services[p]})
+			}
+			if ms != nil && (rtt == nil || *ms < *rtt) {
+				rtt = ms
+			}
+		}
+		// One hardware address that answers for many addresses without any service is a proxy, not devices.
+		if mac != "" && shared[mac] > 8 && len(list) == 0 {
+			return
+		}
+		mu.Lock()
+		for k, n := range count {
+			totals[k] += n
+		}
+		mu.Unlock()
+		vendor := vendors[mac[:min(8, len(mac))]]
+		camera, now := (*Camera)(nil), unixNow()
+		d := Device{IP: ip, MAC: mac, Vendor: vendor, Ports: list, RTT: rtt, First: now, Last: now, Online: true, Self: ip == me.IP}
+		if d.Self {
+			d.Hostname, d.Type = me.Name, "computer"
+		} else {
+			camera = cameraEvidence(ip, open, vendor, onvif[ip])
+			d.Hostname, d.Type, d.Camera = hostname(ip), deviceType(open, camera, vendor), camera
+		}
+		devices[i] = &d
+	})
+	var out []Device
+	for _, d := range devices {
+		if d != nil {
+			out = append(out, *d)
+		}
+	}
+	return out, totals
+}
+
+func sortedIPs(found map[string]string) []string {
+	ips := make([]string, 0, len(found))
+	for ip := range found {
+		ips = append(ips, ip)
+	}
+	slices.SortFunc(ips, compareIP)
+	return ips
+}
+
+func compareIP(a, b string) int {
+	x, _ := netip.ParseAddr(a)
+	y, _ := netip.ParseAddr(b)
+	return x.Compare(y)
+}
+
+// merge puts freshly inspected devices into the list and returns those never seen before.
+// A device keeps its history when its address changes, because the hardware address stays the same.
+func merge(data *Data, fresh []Device) []Device {
+	var added []Device
+	for _, d := range fresh {
+		isNew := true
+		data.Devices = slices.DeleteFunc(data.Devices, func(old Device) bool {
+			same := d.MAC != "" && old.MAC == d.MAC && !d.shared(fresh) || old.IP == d.IP && (old.MAC == d.MAC || d.Self)
+			if same {
+				isNew, d.First = false, min(d.First, old.First)
+			}
+			return same || old.IP == d.IP
+		})
+		d.Known = d.Self || slices.Contains(data.Known, deviceKey(d))
+		data.Devices = append(data.Devices, d)
+		if isNew {
+			added = append(added, d)
+		}
+	}
+	slices.SortFunc(data.Devices, func(a, b Device) int { return compareIP(a.IP, b.IP) })
+	data.Findings, data.Score = assess(data.Devices)
+	return added
+}
+
+// shared tells whether several devices appear behind one hardware address, as with some Wi-Fi repeaters.
+func (d Device) shared(all []Device) bool {
+	return slices.ContainsFunc(all, func(o Device) bool { return o.MAC == d.MAC && o.IP != d.IP })
+}
+
+func announce(data *Data, added []Device) {
+	for _, d := range added {
+		if d.Known {
+			continue
+		}
+		addNote(data, "newdevice", "info", map[string]any{"ip": d.IP})
+		if d.Camera != nil {
+			addNote(data, "camera", "medium", map[string]any{"ip": d.IP})
+		}
+		for _, f := range data.Findings {
+			if f.IP == d.IP && f.Severity == "high" {
+				addNote(data, "risk", "high", map[string]any{"ip": d.IP, "port": *f.Port})
+			}
+		}
+	}
+}
+
+func (s *Scanner) run(network netip.Prefix, settings Settings) {
 	finish := func(d *Data) {}
 	defer func() {
 		if r := recover(); r != nil { // keep the app alive and tell the user
@@ -383,112 +584,132 @@ func (s *Scanner) run(net netip.Prefix, settings Settings) {
 			fmt.Fprintln(os.Stderr, "could not save results:", err)
 		}
 	}()
-	finish = s.scan(net, settings)
+	finish = s.scan(network, settings)
 	if finish == nil {
 		finish = func(d *Data) { addNote(d, "stopped", "info", nil) }
 	}
 }
 
+const keepOffline = 7 * 24 * 3600 // seconds a device stays listed after it was last seen
+
 // scan returns the function that stores the results, or nil when it was stopped.
 func (s *Scanner) scan(network netip.Prefix, settings Settings) func(*Data) {
-	began, timeout := unixNow(), time.Duration(settings.Timeout)*time.Millisecond
-	hosts, alive := hostsIn(network), map[string]*float64{}
-	var mu sync.Mutex
-	s.each("discover", len(hosts), 128, func(i int) {
-		for _, port := range probePorts {
-			if s.stop.Load() {
-				return
-			}
-			if _, ms := probe(hosts[i], port, timeout); ms != nil {
-				mu.Lock()
-				alive[hosts[i]] = ms
-				mu.Unlock()
-				return
-			}
-		}
-	})
-	macs, me := arpTable(), localIP()
-	var ips []string
-	for _, ip := range hosts { // a device in the ARP table answered, even if it ignored every port
-		_, seen := alive[ip]
-		if seen || macs[ip] != "" || ip == me {
-			ips = append(ips, ip)
-		}
-	}
+	began, me := unixNow(), thisComputer()
+	found := locate(hostsIn(network), me, time.Duration(settings.Timeout)*time.Millisecond, s.each, s.stop.Load)
 	if s.stop.Load() {
 		return nil
 	}
-	ports := quickPorts
-	if settings.Profile == "full" {
-		ports = nil
-		for p := range services {
-			ports = append(ports, p)
-		}
-		slices.Sort(ports)
-	}
-	states := make([]string, len(ips)*len(ports))
-	s.each("ports", len(states), 128, func(i int) { states[i], _ = probe(ips[i/len(ports)], ports[i%len(ports)], timeout) })
-	if s.stop.Load() {
-		return nil
-	}
-	totals := map[string]int{"open": 0, "closed": 0, "filtered": 0}
-	for _, v := range states {
-		totals[v]++
-	}
-	onvif := onvifHosts(me)
-	s.store.mu.Lock()
-	old := map[string]Device{}
-	for _, d := range s.store.Data.Devices {
-		old[d.IP] = d
-	}
-	s.store.mu.Unlock()
-	devices := make([]Device, len(ips))
-	s.each("identify", len(ips), 16, func(i int) {
-		ip, open, list := ips[i], map[int]bool{}, []Port{}
-		for j, p := range ports {
-			if states[i*len(ports)+j] == "open" {
-				open[p] = true
-				list = append(list, Port{p, services[p]})
-			}
-		}
-		mac := macs[ip]
-		vendor := vendors[mac[:min(8, len(mac))]]
-		camera := cameraEvidence(ip, open, vendor, onvif[ip])
-		before, seen := old[ip]
-		now := unixNow()
-		d := Device{IP: ip, MAC: mac, Vendor: vendor, Hostname: hostname(ip), Type: deviceType(open, camera, vendor),
-			Ports: list, Camera: camera, RTT: alive[ip], First: now, Last: now, fresh: !seen || before.MAC != mac}
-		if !d.fresh {
-			d.First = before.First
-		}
-		devices[i] = d
-	})
+	devices, totals := inspect(found, me, settings, s.each, s.stop.Load)
 	if s.stop.Load() {
 		return nil
 	}
 	return func(data *Data) {
-		for i := range devices {
-			devices[i].Known = slices.Contains(data.Known, deviceKey(devices[i]))
+		// Devices that did not answer stay listed as not connected, but only from this network and not forever.
+		data.Devices = slices.DeleteFunc(data.Devices, func(d Device) bool {
+			a, err := netip.ParseAddr(d.IP)
+			return err != nil || !network.Contains(a) || d.Self && d.IP != me.IP || unixNow()-d.Last > keepOffline
+		})
+		for i := range data.Devices {
+			data.Devices[i].Online = false
 		}
-		findings, score := assess(devices)
-		for _, d := range devices {
-			if !d.fresh || d.Known {
-				continue
-			}
-			addNote(data, "newdevice", "info", map[string]any{"ip": d.IP})
-			if d.Camera != nil {
-				addNote(data, "camera", "medium", map[string]any{"ip": d.IP})
-			}
-			for _, f := range findings {
-				if f.IP == d.IP && f.Severity == "high" {
-					addNote(data, "risk", "high", map[string]any{"ip": d.IP, "port": *f.Port})
-				}
-			}
-		}
+		s.misses, s.checked = map[string]int{}, unixNow()
+		announce(data, merge(data, devices))
 		addNote(data, "done", "info", map[string]any{"n": len(devices)})
-		data.Devices, data.Findings, data.Score, data.Ports, data.Range = devices, findings, score, totals, network.String()
+		data.Ports, data.Range = totals, network.String()
 		took := math.Round((unixNow()-began)*10) / 10
-		data.History = slices.Insert(data.History, 0, Run{began, took, len(devices), totals["open"], *score})
+		data.History = slices.Insert(data.History, 0, Run{began, took, len(devices), totals["open"], *data.Score})
 		data.History = data.History[:min(len(data.History), 50)]
+	}
+}
+
+const checkEvery = 30 * time.Second
+
+// watch checks again and again which devices are still connected, while the window is open.
+func (s *Scanner) watch(active func() bool) {
+	s.store.mu.Lock()
+	s.misses = map[string]int{}
+	for _, d := range s.store.Data.Devices { // results of an earlier day: one missing answer is enough
+		s.misses[d.IP] = 1
+	}
+	s.store.mu.Unlock()
+	for n := 0; ; n++ {
+		if active() {
+			s.check(n%4 == 0) // every fourth time it also looks for new devices
+		}
+		time.Sleep(checkEvery)
+	}
+}
+
+func (s *Scanner) check(wide bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintln(os.Stderr, "check error:", r)
+		}
+	}()
+	s.store.mu.Lock()
+	settings, round, data := s.store.Settings, s.round, s.store.Data
+	skip := s.state.Running || !settings.Watch || !settings.Consent || settings.Demo || data.Score == nil
+	known := map[string]Device{}
+	for _, d := range data.Devices {
+		known[d.IP] = d
+	}
+	s.store.mu.Unlock()
+	if skip {
+		return
+	}
+	stopped := func() bool {
+		s.store.mu.Lock()
+		defer s.store.mu.Unlock()
+		return s.round != round
+	}
+	me := thisComputer()
+	targets := map[string]string{}
+	for ip := range known {
+		targets[ip] = ""
+	}
+	if network, err := netip.ParsePrefix(data.Range); wide && err == nil {
+		for _, ip := range hostsIn(network) {
+			targets[ip] = ""
+		}
+	}
+	timeout, seen := time.Duration(settings.Timeout)*time.Millisecond, map[string]string{}
+	if me.IP != "" {
+		seen = locate(sortedIPs(targets), me, timeout, quiet, stopped)
+	}
+	// An address that now belongs to other hardware is a different device.
+	fresh := map[string]string{}
+	for ip, mac := range seen {
+		if d, ok := known[ip]; !ok || d.MAC != mac && ip != me.IP || d.Self != (ip == me.IP) {
+			fresh[ip] = mac
+		}
+	}
+	devices, totals := []Device(nil), map[string]int(nil)
+	if len(fresh) > 0 && !stopped() {
+		devices, totals = inspect(fresh, me, settings, quiet, stopped)
+	}
+	if stopped() {
+		return
+	}
+	err := s.store.change(func(d *Data) {
+		if s.round != round || d.Score == nil { // a scan or a reset came first
+			return
+		}
+		d.Devices = slices.DeleteFunc(d.Devices, func(x Device) bool { return x.Self && x.IP != me.IP && me.IP != "" })
+		for i := range d.Devices {
+			x := &d.Devices[i]
+			if _, ok := seen[x.IP]; ok {
+				x.Online, x.Last, s.misses[x.IP] = true, unixNow(), 0
+			} else if s.misses[x.IP]++; s.misses[x.IP] >= 2 { // phones sometimes sleep through one check
+				x.Online = false
+			}
+		}
+		for k, n := range totals {
+			d.Ports[k] += n
+		}
+		s.checked = unixNow()
+		announce(d, merge(d, devices))
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "could not save results:", err)
 	}
 }

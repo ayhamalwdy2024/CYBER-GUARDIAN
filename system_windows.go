@@ -1,10 +1,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -47,6 +52,67 @@ func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func openDefault(address string) {
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
+}
+
+// neighbor is MIB_IPNET_ROW2 from netioapi.h. Its size must be 88 bytes.
+type neighbor struct {
+	family, port  uint16
+	address       [4]byte
+	_             [20]byte
+	index         uint32
+	luid          uint64
+	mac           [32]byte
+	macLength     uint32
+	state         uint32
+	flags         uint32
+	reachableTime uint32
+}
+
+var _ [88]byte = [unsafe.Sizeof(neighbor{})]byte{}
+
+var (
+	bestInterface   = ipHelper.NewProc("GetBestInterface")
+	resolveNeighbor = ipHelper.NewProc("ResolveIpNetEntry2")
+)
+
+// linkLayer asks every address by ARP. Windows first discards what it remembered, so only devices
+// that answer now are returned.
+func linkLayer(ips []string, run runner, stopped func() bool) map[string]string {
+	if bestInterface.Find() != nil || resolveNeighbor.Find() != nil {
+		return nil
+	}
+	found := map[string]string{}
+	var mu sync.Mutex
+	run("discover", len(ips), 128, func(i int) {
+		if stopped() {
+			return
+		}
+		if mac := resolveMAC(ips[i]); mac != "" {
+			mu.Lock()
+			found[ips[i]] = mac
+			mu.Unlock()
+		}
+	})
+	return found
+}
+
+func resolveMAC(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || !a.Is4() {
+		return ""
+	}
+	row := neighbor{family: syscall.AF_INET, address: a.As4()}
+	if r, _, _ := bestInterface.Call(uintptr(binary.LittleEndian.Uint32(row.address[:])), uintptr(unsafe.Pointer(&row.index))); r != 0 {
+		return ""
+	}
+	if r, _, _ := resolveNeighbor.Call(uintptr(unsafe.Pointer(&row)), 0); r != 0 || row.macLength != 6 {
+		return ""
+	}
+	mac := strings.ToUpper(net.HardwareAddr(row.mac[:6]).String())
+	if mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF" {
+		return ""
+	}
+	return mac
 }
 
 // ifRow mirrors the start of MIB_IF_ROW2 from netioapi.h. Its size must be 1352 bytes.
