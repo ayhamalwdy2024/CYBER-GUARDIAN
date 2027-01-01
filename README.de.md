@@ -39,7 +39,10 @@ Die Bilder zeigen die eingebauten Beispieldaten, kein echtes Netzwerk.
 
 ### Windows 10 und 11: ohne Installation
 
-1. Laden Sie [**CyberGuardian.exe**](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/releases/latest/download/CyberGuardian.exe) herunter.
+> [!IMPORTANT]
+> Laden Sie das Programm **nur mit Google Chrome oder Opera herunter, nicht mit Microsoft Edge**. Edge hält die Datei eventuell zurück, weil sie neu ist und keine kostenpflichtige Signatur hat.
+
+1. Öffnen Sie diese Seite in Chrome oder Opera und laden Sie [**CyberGuardian.exe**](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/releases/latest/download/CyberGuardian.exe) herunter.
 2. Doppelklicken Sie darauf. Die App öffnet sich in einem eigenen Fenster.
 3. Zum Beenden schließen Sie das Fenster. Das Programm endet kurz danach selbst.
 
