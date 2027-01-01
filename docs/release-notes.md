@@ -2,7 +2,7 @@ First public release, in English, Arabic and German.
 
 **Important:** download the program with Google Chrome or Opera only, not with Microsoft Edge. Edge may hold back the file because it is new and has no paid signature.
 
-**مهم:** نزّل البرنامج من متصفح Google Chrome أو Opera حصرًا، وليس من Microsoft Edge.
+<p dir="rtl"><strong>مهم:</strong> نزّل البرنامج من متصفح Google Chrome أو Opera حصرًا، وليس من Microsoft Edge.</p>
 
 **Wichtig:** Laden Sie das Programm nur mit Google Chrome oder Opera herunter, nicht mit Microsoft Edge.
 
