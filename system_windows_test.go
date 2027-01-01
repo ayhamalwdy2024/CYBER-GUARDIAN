@@ -19,7 +19,7 @@ func TestOnlyRealDevicesAnswer(t *testing.T) {
 	}
 	start := time.Now()
 	found := locate(hosts, me, time.Second, quiet, func() bool { return false })
-	t.Logf("%v of %d answered in %v", found, len(hosts), time.Since(start))
+	t.Logf("%d of %d answered in %v", len(found), len(hosts), time.Since(start))
 }
 
 func TestIcons(t *testing.T) {

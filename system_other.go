@@ -48,13 +48,26 @@ func linkLayer(ips []string, run runner, stopped func() bool) map[string]string 
 		time.Sleep(500 * time.Millisecond)
 	}
 	raw, _ := os.ReadFile("/proc/net/arp")
-	table, found := parseARP(string(raw)), map[string]string{}
+	table, found := parseARP(validARP(string(raw))), map[string]string{}
 	for _, ip := range ips {
 		if mac := table[ip]; mac != "" {
 			found[ip] = mac
 		}
 	}
 	return found
+}
+
+// validARP drops entries without the "complete" flag. Linux still prints the address of a device that is gone.
+func validARP(text string) string {
+	var keep []string
+	for _, line := range strings.Split(text, "\n") {
+		if f := strings.Fields(line); len(f) > 3 {
+			if flags, err := strconv.ParseUint(f[2], 0, 32); err == nil && flags&2 != 0 {
+				keep = append(keep, line)
+			}
+		}
+	}
+	return strings.Join(keep, "\n")
 }
 
 func setIcons(bool) error { return errors.ErrUnsupported }

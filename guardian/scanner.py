@@ -83,7 +83,8 @@ def read_arp():
     try:
         if sys.platform.startswith("linux"):
             with open("/proc/net/arp", encoding="ascii") as f:
-                lines = f.read()
+                # Linux still prints the address of a device that is gone, without the flag "complete".
+                lines = "".join(x for x in f if re.search(r"\s0x[0-9a-f]*[2367abef]\s", x))
         else:
             lines = subprocess.run(["arp", "-a"], capture_output=True, timeout=30,
                                    **NO_WINDOW).stdout.decode("ascii", "replace")
