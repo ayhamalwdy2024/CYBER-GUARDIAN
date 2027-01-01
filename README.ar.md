@@ -41,8 +41,7 @@
 
 ### ويندوز 10 و 11: دون تثبيت أي شيء
 
-> [!IMPORTANT]
-> نزّل البرنامج من متصفح **Google Chrome أو Opera حصرًا، وليس من Microsoft Edge**. قد يوقف Edge تنزيل الملف لأنه جديد وبلا توقيع مدفوع.
+> **مهم:** نزّل البرنامج من متصفح **Google Chrome أو Opera حصرًا، وليس من Microsoft Edge**. قد يوقف Edge تنزيل الملف لأنه جديد وبلا توقيع مدفوع.
 
 1. افتح هذه الصفحة في Chrome أو Opera ونزّل [**CyberGuardian.exe**](https://github.com/ayhamalwdy2024/CYBER-GUARDIAN/releases/latest/download/CyberGuardian.exe).
 2. انقر عليه نقرًا مزدوجًا، فيُفتح التطبيق في نافذته الخاصة.
